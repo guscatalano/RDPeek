@@ -136,6 +136,18 @@ action — but only when it was started with `--allow-trace` (off by default), e
 `rdpeek-agent serve --allow-trace`. The package is then pulled back over the files
 channel and surfaced with a copy/open dialog, just like Export bundle.
 
+### Something not working with your RDP client? (mstsc / Remote Desktop / Windows App)
+
+Keep the failing connection open, then in the Companion go to **Diagnostics →
+Collect diagnostics (.zip)** (also in the toolbar's `…` menu). It writes one .zip
+to Downloads with a `SUMMARY.txt` of automatic findings plus: installed RDP client
+packages, which process hosts each session and whether it loaded the RDPeek
+plugins, window detection, pipes, AddIns registration + activation test, the RDP
+client / application / packaged-app event logs, RDPeek's logs (including ones a
+packaged client virtualised into its private storage) and the client's own recent
+logs. Read-only, no admin, no agent needed. Without the Companion:
+`rdpeek-doctor collect [--out <dir>]`.
+
 ## Layout
 
 ```

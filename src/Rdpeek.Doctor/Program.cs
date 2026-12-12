@@ -17,6 +17,8 @@ using Rdpeek.Doctor;
 //   rdpeek-doctor drivers                  Check client display drivers against RDPeek's
 //                                          known-bad list (fetched from GitHub).
 //   rdpeek-doctor update                   Check GitHub Releases for a newer RDPeek.
+//   rdpeek-doctor collect [--out <dir>]    Gather client diagnostics (registrations, RDP client
+//                                          processes/windows, event logs, logs) into one .zip.
 
 int seconds = 0;
 int secondsAt = Array.FindIndex(args, a => a.Equals("--seconds", StringComparison.OrdinalIgnoreCase));
@@ -38,6 +40,18 @@ switch (args.Length > 0 ? args[0].ToLowerInvariant() : "")
 
     case "drivers":
         return DriverCheck.Run();
+
+    case "collect":
+    {
+        int outAt = Array.FindIndex(args, x => x.Equals("--out", StringComparison.OrdinalIgnoreCase));
+        string? outDir = outAt >= 0 && outAt + 1 < args.Length ? args[outAt + 1] : null;
+        var r = ClientDiagBundle.Collect(outDir, progress: m => Console.WriteLine("  " + m));
+        Console.WriteLine();
+        Console.WriteLine(r.Summary);
+        Console.WriteLine($"  Saved: {r.ZipPath}");
+        Console.WriteLine();
+        return 0;
+    }
 
     case "update":
     {

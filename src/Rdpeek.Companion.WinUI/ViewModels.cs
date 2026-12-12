@@ -81,6 +81,8 @@ internal static class UiBrushes
 /// <summary>x:Bind function helpers for severity → colour/glyph in the Diagnostics tab.</summary>
 public static class Ui
 {
+    public static bool Not(bool b) => !b;
+
     public static Brush SeverityBrush(string severity) => severity switch
     {
         "Pass" => UiBrushes.Ok,
@@ -1275,51 +1277,58 @@ public partial class MainViewModel : ObservableObject
             : $"{reports.Count} plugin(s): {reports.Count - fail - warn} ok · {warn} warning(s) · {fail} failure(s).";
     }
 
+    /// <summary>The live dashboard state as JSON (host, channels, counters, frames, diagnostics) —
+    /// shared by Export bundle and Collect client diagnostics.</summary>
+    private (string Json, string Host) BuildBundleJson()
+    {
+        var st = ConnectedAgent();
+        var s = st?.Sysinfo;
+        var bundle = new
+        {
+            generatedUtc = DateTime.UtcNow,
+            connection = ConnectionSummary,
+            host = s is null ? null : new
+            {
+                s.HostName, s.OsProductName, s.OsDisplayVer, build = $"{s.OsBuild}.{s.OsUbr}",
+                s.CpuName, s.CpuLogical, s.CpuPercent, s.MemTotalBytes, s.MemAvailBytes,
+                s.UserName, s.SessionId, s.ClientName, s.Protocol, s.UptimeMs,
+            },
+            channels = Channels.Select(c => new { c.Name, c.Kind, c.Activation, c.Module, c.Clsid }),
+            dvcTraffic = DvcTraffic.Select(d => new { d.Name, d.Sent, d.Received, d.SendRate, d.RecvRate, d.Rtt }),
+            linkQuality = LinkQuality.Select(l => new { l.Name, l.Value, l.Instance }),
+            rtt = new { server = RttServer, client = RttClient, gap = RttGap, note = RttExplain },
+            clientMeasured = ClientMeasured,
+            systemDetail = st?.System is not { } sd ? null : new
+            {
+                sd.BuildLabEx, sd.BuildLab, sd.EditionId, sd.DisplayVersion, sd.InstallDate,
+                sd.RegisteredOwner, sd.UptimeMs,
+                hotfixes = sd.Hotfixes.Select(h => new { h.HotfixId, h.Description, h.InstalledOn }),
+                gpus = sd.Gpus.Select(g => new { g.Name, g.DriverVersion, g.DriverDate, g.VramBytes, g.Status }),
+                devices = sd.Devices.Select(p => new { p.Name, p.DeviceClass, p.Status, p.Problem }),
+                notes = sd.Notes,
+            },
+            diagnostics = Diagnostics.Select(r => new
+            {
+                r.PluginKey, r.Source, r.Name, r.Activation, r.ModulePath, r.Bitness, r.Clsid, r.Worst,
+                checks = r.Checks.Select(c => new { c.Severity, c.Message }),
+            }),
+            recentFrames = _allFrames.Select(f => new
+            {
+                f.Time, f.Dir, f.Message, f.Size, f.Req, f.Note, fields = f.Fields.Select(x => x.Text),
+            }),
+        };
+
+        string json = System.Text.Json.JsonSerializer.Serialize(
+            bundle, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+        return (json, s?.HostName is { Length: > 0 } h ? h : "session");
+    }
+
     [RelayCommand]
     private void ExportBundle()
     {
         try
         {
-            var st = ConnectedAgent();
-            var s = st?.Sysinfo;
-            var bundle = new
-            {
-                generatedUtc = DateTime.UtcNow,
-                connection = ConnectionSummary,
-                host = s is null ? null : new
-                {
-                    s.HostName, s.OsProductName, s.OsDisplayVer, build = $"{s.OsBuild}.{s.OsUbr}",
-                    s.CpuName, s.CpuLogical, s.CpuPercent, s.MemTotalBytes, s.MemAvailBytes,
-                    s.UserName, s.SessionId, s.ClientName, s.Protocol, s.UptimeMs,
-                },
-                channels = Channels.Select(c => new { c.Name, c.Kind, c.Activation, c.Module, c.Clsid }),
-                dvcTraffic = DvcTraffic.Select(d => new { d.Name, d.Sent, d.Received, d.SendRate, d.RecvRate, d.Rtt }),
-                linkQuality = LinkQuality.Select(l => new { l.Name, l.Value, l.Instance }),
-                rtt = new { server = RttServer, client = RttClient, gap = RttGap, note = RttExplain },
-                clientMeasured = ClientMeasured,
-                systemDetail = st?.System is not { } sd ? null : new
-                {
-                    sd.BuildLabEx, sd.BuildLab, sd.EditionId, sd.DisplayVersion, sd.InstallDate,
-                    sd.RegisteredOwner, sd.UptimeMs,
-                    hotfixes = sd.Hotfixes.Select(h => new { h.HotfixId, h.Description, h.InstalledOn }),
-                    gpus = sd.Gpus.Select(g => new { g.Name, g.DriverVersion, g.DriverDate, g.VramBytes, g.Status }),
-                    devices = sd.Devices.Select(p => new { p.Name, p.DeviceClass, p.Status, p.Problem }),
-                    notes = sd.Notes,
-                },
-                diagnostics = Diagnostics.Select(r => new
-                {
-                    r.PluginKey, r.Source, r.Name, r.Activation, r.ModulePath, r.Bitness, r.Clsid, r.Worst,
-                    checks = r.Checks.Select(c => new { c.Severity, c.Message }),
-                }),
-                recentFrames = _allFrames.Select(f => new
-                {
-                    f.Time, f.Dir, f.Message, f.Size, f.Req, f.Note, fields = f.Fields.Select(x => x.Text),
-                }),
-            };
-
-            string json = System.Text.Json.JsonSerializer.Serialize(
-                bundle, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
-            string host = s?.HostName is { Length: > 0 } h ? h : "session";
+            var (json, host) = BuildBundleJson();
             string safe = new string(host.Select(ch => char.IsLetterOrDigit(ch) ? ch : '-').ToArray());
             string file = System.IO.Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads",
@@ -1336,6 +1345,47 @@ public partial class MainViewModel : ObservableObject
 
     /// <summary>Set by the window: called with the bundle path so it can show a copy/open dialog.</summary>
     public Action<string>? ExportCompleted;
+
+    [ObservableProperty] private bool _collectBusy;
+
+    /// <summary>
+    /// One click → a .zip in Downloads with everything needed to see why RDPeek isn't working with this
+    /// machine's RDP client (mstsc / Remote Desktop / Windows App): installed client packages, which
+    /// process hosts each session and whether it loaded our plugins, window detection, pipes,
+    /// registration + activation test, the client's event logs and log files, and this dashboard's state.
+    /// Read-only; needs no admin and no agent.
+    /// </summary>
+    [RelayCommand]
+    private async Task CollectClientDiagnostics()
+    {
+        if (CollectBusy) return;
+        CollectBusy = true;
+        Status = "Collecting client diagnostics…";
+        try
+        {
+            var extra = new Dictionary<string, string>();
+            try { extra["companion-state.json"] = BuildBundleJson().Json; } catch (Exception ex) { extra["companion-state.json"] = $"(failed: {ex.Message})"; }
+            extra["connections.txt"] = string.Join(Environment.NewLine, Connections.Select(c =>
+                $"{c.Tag} host='{c.Host}' window='{c.Window}' agent='{c.Agent}' | {c.ClientText} | {c.ControlText} | {c.ServerText}" +
+                (c.ControlHint.Length > 0 ? $" | hint: {c.ControlHint}" : "") +
+                (c.State is { } st ? $" | broker pid={st.Pid} clientPid={st.ClientPid} status={st.Status}" : "")));
+
+            var result = await Task.Run(() => ClientDiagBundle.Collect(
+                extraFiles: extra,
+                progress: msg => _dispatcher.TryEnqueue(() => Status = msg)));
+
+            Status = $"Client diagnostics saved to {result.ZipPath}";
+            ExportCompleted?.Invoke(result.ZipPath);
+        }
+        catch (Exception ex)
+        {
+            Status = $"Collecting diagnostics failed: {ex.Message}";
+        }
+        finally
+        {
+            CollectBusy = false;
+        }
+    }
 
     /// <summary>
     /// Client-side ETW trace: capture mstsc/msrdc's own RDP providers on THIS machine and package
