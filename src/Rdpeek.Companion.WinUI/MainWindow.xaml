@@ -48,6 +48,8 @@
                 <AppBarButton Label="Export bundle" Icon="Download" Command="{x:Bind Vm.ExportBundleCommand}"
                               ToolTipService.ToolTip="Collect host, channels, counters, frames and diagnostics into a shareable JSON file" />
                 <CommandBar.SecondaryCommands>
+                    <AppBarButton Label="Collect client diagnostics (.zip)" Icon="Repair" Command="{x:Bind Vm.CollectClientDiagnosticsCommand}"
+                                  ToolTipService.ToolTip="Something not working with your RDP client (e.g. Windows App)? Gathers registrations, client processes, windows, event logs and log files into one .zip to share" />
                     <AppBarButton Label="Copy agent-install command" Command="{x:Bind Vm.CopyInstallCommand}" />
                     <AppBarSeparator />
                     <AppBarButton Label="Trace server (ETW)" Icon="Repair" Command="{x:Bind Vm.TraceServerCommand}"
@@ -828,6 +830,15 @@
                                         <FontIcon FontSize="14" Glyph="&#xE72C;" /><TextBlock Text="Re-run" />
                                     </StackPanel>
                                 </Button>
+                                <Button Style="{StaticResource AccentButtonStyle}"
+                                        Command="{x:Bind Vm.CollectClientDiagnosticsCommand}"
+                                        IsEnabled="{x:Bind local:Ui.Not(Vm.CollectBusy), Mode=OneWay}"
+                                        ToolTipService.ToolTip="Keep the failing RDP connection open, then click. Saves one .zip (Downloads) with everything needed to diagnose it — share that file.">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon FontSize="14" Glyph="&#xE9D9;" /><TextBlock Text="Collect diagnostics (.zip)" />
+                                    </StackPanel>
+                                </Button>
+                                <ProgressRing Width="16" Height="16" IsActive="{x:Bind Vm.CollectBusy, Mode=OneWay}" />
                                 <TextBlock VerticalAlignment="Center" FontWeight="SemiBold"
                                            Text="{x:Bind Vm.DiagnosticsSummary, Mode=OneWay}" />
                             </StackPanel>
