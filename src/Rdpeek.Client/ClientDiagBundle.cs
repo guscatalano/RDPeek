@@ -260,38 +260,32 @@ public static class ClientDiagBundle
     private static string Windows(List<string> hints, List<(int Pid, string Name, bool)> sessionHosts)
     {
         var sb = new StringBuilder();
-        var detected = RdpWindows.Enumerate();
+        var snap = RdpWindows.Snapshot();
+        var detected = RdpWindows.Pick(snap);
         sb.AppendLine($"Windows the Companion recognises as RDP sessions: {detected.Count}");
         foreach (var w in detected)
             sb.AppendLine($"  pid={w.Pid}  hwnd=0x{w.Hwnd:X}  host='{w.Host}'  title='{w.Title}'");
         sb.AppendLine();
 
+        // Every frame that contains a live RDP session surface (IHWindowClass), whoever owns it, plus all
+        // windows of RDP-related processes — enough to see how a new client lays out its windows.
         var pids = sessionHosts.Select(h => h.Pid).ToHashSet();
-        var names = new Dictionary<int, string>();
-        sb.AppendLine("All visible top-level windows of RDP-related processes:");
-        EnumWindows((hwnd, _) =>
+        sb.AppendLine("Visible top-level windows that contain an RDP session surface or belong to an RDP-related process:");
+        foreach (var t in snap)
         {
-            if (!IsWindowVisible(hwnd)) return true;
-            GetWindowThreadProcessId(hwnd, out uint upid);
-            int pid = (int)upid;
-            if (!names.TryGetValue(pid, out var pname))
-            {
-                try { using var pr = Process.GetProcessById(pid); pname = pr.ProcessName; } catch { pname = "?"; }
-                names[pid] = pname;
-            }
-            bool rdpish = pids.Contains(pid) || ClientNameHints.Any(h => pname.Contains(h, StringComparison.OrdinalIgnoreCase));
-            if (!rdpish) return true;
-
-            var cls = new StringBuilder(256); GetClassName(hwnd, cls, cls.Capacity);
-            var title = new StringBuilder(512); GetWindowText(hwnd, title, title.Capacity);
-            GetWindowRect(hwnd, out var r);
-            sb.AppendLine($"  [{pid}] {pname,-14} hwnd=0x{hwnd:X}  {r.Right - r.Left}x{r.Bottom - r.Top}  class='{cls}'  title='{title}'");
-            return true;
-        }, IntPtr.Zero);
+            bool rdpish = t.SurfacePids.Count > 0 || pids.Contains(t.Pid)
+                          || ClientNameHints.Any(h => t.Process.Contains(h, StringComparison.OrdinalIgnoreCase));
+            if (!rdpish) continue;
+            string surf = t.SurfacePids.Count > 0 ? $"  SURFACE(pid {string.Join(",", t.SurfacePids)})" : "";
+            sb.AppendLine($"  [{t.Pid}] {t.Process,-16} hwnd=0x{t.Hwnd:X}  area={t.Area}  class='{t.Class}'  title='{t.Title}'{surf}");
+        }
 
         var detectedPids = detected.Select(w => w.Pid).ToHashSet();
         foreach (var h in sessionHosts.Where(h => !detectedPids.Contains(h.Pid)))
             hints.Add($"Session host {h.Name} (pid {h.Pid}) has no window the Companion recognises (see windows.txt).");
+        if (sessionHosts.Count > 0 && !snap.Any(t => t.SurfacePids.Count > 0))
+            hints.Add("A session host is running but no IHWindowClass session surface was found — this client lays out " +
+                      "its session window differently; windows.txt shows what it created.");
         return sb.ToString();
     }
 
@@ -481,15 +475,7 @@ public static class ClientDiagBundle
         finally { CloseHandle(h); }
     }
 
-    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lparam);
-    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
 
-    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lparam);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder s, int max);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder s, int max);
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
-    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
