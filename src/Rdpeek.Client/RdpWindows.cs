@@ -17,6 +17,9 @@ public static class RdpWindows
     private static extern bool EnumWindows(EnumWindowsProc proc, IntPtr lparam);
 
     [DllImport("user32.dll")]
+    private static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc proc, IntPtr lparam);
+
+    [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsWindowVisible(IntPtr hwnd);
 
@@ -123,13 +126,24 @@ public static class RdpWindows
         }
     }
 
-    // RDP client processes we recognize. Classic mstsc hosts each connection in a stable
-    // "TscShellContainerClass" top-level window. The modern client (msrdc — the "Remote Desktop" /
-    // Windows Desktop / AVD client) is WinUI-based and has no stable, semantic session-window class,
-    // so — as every window-manager script that supports it does — we match it by process and pick its
-    // largest real top-level window, excluding chrome (dialogs, the connection bar, our overlay).
+    // How we find sessions, most reliable first:
+    //
+    //  1. The session SURFACE. Every Microsoft RDP client renders through the same ActiveX core
+    //     (mstscax.dll in mstsc, rdclientax.dll in msrdc / Windows App), and that core always creates an
+    //     input-handler child window of class "IHWindowClass" for a live session. Its owning PID is the
+    //     process that runs the session — the one our plugins are loaded into, the one the broker reports
+    //     as ClientPid, and the one serving \\.\pipe\rdpeek-window-<pid>. The session's frame is that
+    //     window's top-level root, WHOEVER owns it: newer Windows App builds can parent the session into
+    //     a frame owned by a different process, and may run sessions under a process that isn't called
+    //     msrdc at all. Anchoring on the surface makes us independent of both.
+    //  2. Fallback, for clients whose session isn't live yet (connecting, credential prompt): by process
+    //     name. mstsc's stable "TscShellContainerClass"; for msrdc the largest titled non-chrome window.
     private static readonly System.Collections.Generic.HashSet<string> ClientProcesses =
         new(StringComparer.OrdinalIgnoreCase) { "mstsc", "msrdc" };
+
+    /// <summary>Child-window classes the RDP ActiveX core creates for a live session.</summary>
+    public static readonly System.Collections.Generic.HashSet<string> SurfaceClasses =
+        new(StringComparer.Ordinal) { "IHWindowClass" };
 
     // The one class we key mstsc off precisely; other mstsc windows (BBar, tooltips) are not connections.
     private const string MstscSessionClass = "TscShellContainerClass";
@@ -139,54 +153,94 @@ public static class RdpWindows
     private static readonly System.Collections.Generic.HashSet<string> ChromeClasses =
         new(StringComparer.Ordinal) { "#32770", "BBarWindowClass", "TscConnBarWndClass", "RdpeekOverlay" };
 
-    public static List<RdpWindow> Enumerate()
+    /// <summary>A top-level window as seen by <see cref="Snapshot"/>: enough to pick sessions without
+    /// touching Win32 again (so <see cref="Pick"/> is unit-testable).</summary>
+    public sealed record TopWindow(
+        IntPtr Hwnd, int Pid, string Process, string Class, string Title, bool Visible, long Area,
+        IReadOnlyList<int> SurfacePids);
+
+    public static List<RdpWindow> Enumerate() => Pick(Snapshot());
+
+    /// <summary>All visible top-level windows, each with the PIDs of any RDP session surfaces
+    /// (<see cref="SurfaceClasses"/>) found among its descendants — including ones owned by another
+    /// process (cross-process parenting).</summary>
+    public static List<TopWindow> Snapshot()
     {
-        // Gather candidates first, then reduce msrdc's several windows (connection center, session,
-        // dialogs) down to one session window per process by picking the largest.
-        var candidates = new List<(RdpWindow Win, string Proc, long Area)>();
+        var tops = new List<TopWindow>();
+        var names = new Dictionary<int, string>();
+        string ProcName(int pid)
+        {
+            if (names.TryGetValue(pid, out var n)) return n;
+            try { using var p = Process.GetProcessById(pid); n = p.ProcessName; } catch { n = ""; }
+            return names[pid] = n;
+        }
 
         EnumWindows((hwnd, _) =>
         {
             if (!IsWindowVisible(hwnd)) return true;
-            int len = GetWindowTextLength(hwnd);
-            if (len == 0) return true;
-
             GetWindowThreadProcessId(hwnd, out uint pid);
-            string procName;
-            try { procName = Process.GetProcessById((int)pid).ProcessName; }
-            catch { return true; }
-            if (!ClientProcesses.Contains(procName)) return true;
 
-            var clsSb = new StringBuilder(128);
-            GetClassName(hwnd, clsSb, clsSb.Capacity);
-            var cls = clsSb.ToString();
-            if (ChromeClasses.Contains(cls)) return true;
+            var surfaces = new List<int>();
+            EnumChildWindows(hwnd, (child, _) =>
+            {
+                var c = new StringBuilder(64);
+                GetClassName(child, c, c.Capacity);
+                if (SurfaceClasses.Contains(c.ToString()))
+                {
+                    GetWindowThreadProcessId(child, out uint cpid);
+                    if (!surfaces.Contains((int)cpid)) surfaces.Add((int)cpid);
+                }
+                return true;
+            }, IntPtr.Zero);
 
-            bool isMstsc = procName.Equals("mstsc", StringComparison.OrdinalIgnoreCase);
-            // mstsc: only the exact session class counts. msrdc: any non-chrome titled window is a
-            // candidate (we can't rely on its class), narrowed to the largest below.
-            if (isMstsc && !cls.Equals(MstscSessionClass, StringComparison.Ordinal)) return true;
-
-            var sb = new StringBuilder(len + 1);
-            GetWindowText(hwnd, sb, sb.Capacity);
-            var title = sb.ToString();
-
+            var cls = new StringBuilder(128);
+            GetClassName(hwnd, cls, cls.Capacity);
+            int len = GetWindowTextLength(hwnd);
+            var title = new StringBuilder(len + 1);
+            if (len > 0) GetWindowText(hwnd, title, title.Capacity);
             long area = 0;
             if (GetWindowRect(hwnd, out var r))
                 area = (long)Math.Max(0, r.Right - r.Left) * Math.Max(0, r.Bottom - r.Top);
 
-            candidates.Add((new RdpWindow(hwnd, (int)pid, title, ParseHost(title)), procName, area));
+            tops.Add(new TopWindow(hwnd, (int)pid, ProcName((int)pid), cls.ToString(), title.ToString(),
+                                   true, area, surfaces));
             return true;
         }, IntPtr.Zero);
+        return tops;
+    }
 
+    /// <summary>Pick the RDP session windows out of a <see cref="Snapshot"/>. Pure.</summary>
+    public static List<RdpWindow> Pick(IReadOnlyList<TopWindow> tops)
+    {
         var windows = new List<RdpWindow>();
-        // One session window per process: for mstsc each PID already yields a single session-class
-        // window; for msrdc we keep only the largest window of each PID (the session, not its chrome).
-        foreach (var group in candidates.GroupBy(c => c.Win.Pid))
+        var anchoredPids = new HashSet<int>();
+
+        // 1) Surface-anchored: one window per (frame, session process). The PID reported is the surface
+        //    owner (the RDP core's process), not the frame's owner.
+        foreach (var t in tops)
         {
-            var pick = group.OrderByDescending(c => c.Area).First();
-            windows.Add(pick.Win);
+            if (!t.Visible || t.SurfacePids.Count == 0 || ChromeClasses.Contains(t.Class)) continue;
+            foreach (var spid in t.SurfacePids)
+            {
+                string title = t.Title.Length > 0 ? t.Title
+                    : tops.FirstOrDefault(o => o.Pid == spid && o.Title.Length > 0)?.Title ?? "";
+                windows.Add(new RdpWindow(t.Hwnd, spid, title, ParseHost(title)));
+                anchoredPids.Add(spid);
+            }
         }
+
+        // 2) Fallback by process name for clients with no live surface yet. One window per process:
+        //    mstsc's exact session class, or msrdc's largest titled non-chrome window.
+        var candidates = tops.Where(t =>
+                t.Visible && t.Title.Length > 0 && !anchoredPids.Contains(t.Pid)
+                && ClientProcesses.Contains(t.Process) && !ChromeClasses.Contains(t.Class)
+                && (!t.Process.Equals("mstsc", StringComparison.OrdinalIgnoreCase)
+                    || t.Class.Equals(MstscSessionClass, StringComparison.Ordinal))
+                && !windows.Any(w => w.Hwnd == t.Hwnd))
+            .GroupBy(t => t.Pid)
+            .Select(g => g.OrderByDescending(t => t.Area).First());
+        foreach (var t in candidates)
+            windows.Add(new RdpWindow(t.Hwnd, t.Pid, t.Title, ParseHost(t.Title)));
 
         return windows;
     }

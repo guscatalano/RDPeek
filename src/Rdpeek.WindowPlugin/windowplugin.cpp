@@ -109,7 +109,33 @@ static HWND FindMstscWindow()
         if (area > c->bestArea) { c->bestArea = area; c->best = h; }          // msrdc: largest wins
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
-    return ctx.exact ? ctx.exact : ctx.best;
+    if (ctx.exact) return ctx.exact;
+
+    // The RDP core (mstscax/rdclientax) — which is what loaded us — always creates an "IHWindowClass"
+    // input-handler child for a live session. Its top-level root is the session frame even when that
+    // frame belongs to ANOTHER process (newer Windows App builds can parent the session into their own
+    // shell window) or this process has no titled top-level window at all. Prefer it over "largest".
+    struct Surf { DWORD pid; HWND root; long area; } s{ ctx.pid, nullptr, 0 };
+    EnumWindows([](HWND top, LPARAM lp) -> BOOL {
+        if (!IsWindowVisible(top)) return TRUE;
+        auto* sp = reinterpret_cast<Surf*>(lp);
+        struct Inner { Surf* s; HWND top; } in{ sp, top };
+        EnumChildWindows(top, [](HWND child, LPARAM lp2) -> BOOL {
+            auto* i = reinterpret_cast<Inner*>(lp2);
+            DWORD pid = 0; GetWindowThreadProcessId(child, &pid);
+            if (pid != i->s->pid) return TRUE;
+            wchar_t cls[64] = {}; GetClassNameW(child, cls, 64);
+            if (wcscmp(cls, L"IHWindowClass") != 0) return TRUE;
+            RECT r{}; GetWindowRect(i->top, &r);
+            long area = (long)(r.right - r.left) * (r.bottom - r.top);
+            if (!i->s->root || area > i->s->area) { i->s->root = i->top; i->s->area = area; }
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&in));
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&s));
+    if (s.root) return s.root;
+
+    return ctx.best;
 }
 
 // mstsc's fullscreen connection bar ("BBar") lives in the same process as a sibling window.
